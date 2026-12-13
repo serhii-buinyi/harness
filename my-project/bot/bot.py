@@ -4,9 +4,10 @@
                          the PDF has one, OCR for scanned pages) and the .txt is
                          sent back. Caption: OCR language (e.g. ukr+eng), add
                          "ocr" to force OCR on every page.
-- Send a text message -> it goes to the Claude agent (CLAUDE.md and the agents in
-                         .claude/agents are loaded). The conversation continues
-                         until /new. Messages sent while the agent works are
+- Send a text message -> it goes to the Claude agent (system prompt from
+                         bot/system_prompt.md, plus the BOT_AGENTS subagents from
+                         .claude/agents). The conversation continues until /new,
+                         also across bot restarts. Messages sent while the agent works are
                          passed to it as soon as it finishes its current step.
 - /stop (or "stop")   -> cancels the running PDF conversion or agent task.
 - /status ("status")  -> what is running, for how long, and its progress.
@@ -23,6 +24,8 @@ Config (env vars; on AWS systemd loads them from SSM Parameter Store):
   ALLOWED_USER_IDS     comma-separated numeric Telegram user IDs
   PROJECT_DIR          project root (default: parent of this file's folder)
   CLAUDE_MODEL         default claude-opus-5-5
+  MAX_BUDGET_USD       spend cap per agent task (default 5)
+  BOT_STATE_FILE       where chat sessions are saved (default ~/.pdf-agent-sessions.json)
 The secrets are removed from this process's environment at start-up, so the
 PDF tools and the agent's shell commands never inherit them.
 """
@@ -40,6 +43,7 @@ import signal
 import subprocess
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,6 +62,7 @@ from claude_agent_sdk.types import (
     PermissionResultDeny,
     ToolPermissionContext,
 )
+import yaml
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ChatType
 from telegram.error import TelegramError
@@ -82,6 +87,16 @@ OUTPUT_DIR = PROJECT_DIR / "output"
 WRITABLE_DIRS = (INPUT_DIR.resolve(), OUTPUT_DIR.resolve())
 PDF_SCRIPT = PROJECT_DIR / "scripts" / "pdf2txt.sh"
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+MAX_BUDGET_USD = float(os.environ.get("MAX_BUDGET_USD", "5"))
+STATE_FILE = Path(os.environ.get("BOT_STATE_FILE", Path.home() / ".pdf-agent-sessions.json"))
+SYSTEM_PROMPT_FILE = Path(__file__).resolve().parent / "system_prompt.md"
+# Only these subagents are loaded in the bot. The others in .claude/agents
+# (architect, devops, security, reviewer) work on terraform/ and src/, which are
+# not deployed to the server; they are for local development with Claude Code.
+BOT_AGENTS = ("pdf-processor",)
+# No web access in the bot: PDF text is untrusted, and a prompt injected into it
+# must not get a way to send data out. (Bash still needs the user's approval.)
+BOT_DISALLOWED_TOOLS = ["WebFetch", "WebSearch"]
 
 APPROVAL_TIMEOUT_S = 600
 QUESTION_TIMEOUT_S = 1800
@@ -92,20 +107,9 @@ APPROVAL_INLINE_MAX = 2500  # longer tool inputs are sent as a file next to the 
 LANG_RE = re.compile(r"^[a-z_]{3,}(\+[a-z_]{3,})*$")
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "Glob", "Grep", "LS"}  # free inside the project, refused outside
+GLOB_CHARS = set("*?[{")
 STOP_WORDS = {"stop", "cancel", "стоп"}
 STATUS_WORDS = {"status", "status?", "статус"}
-
-TELEGRAM_APPENDIX = (
-    "You are being used through a Telegram chat. Reply in short plain text "
-    "(no Markdown tables). Uploaded PDFs are in input/ and their text in output/. "
-    "To convert a PDF use: scripts/pdf2txt.sh <file.pdf> [lang] [dpi] [auto|ocr]. "
-    "You may only create or edit files inside input/ and output/. Every shell "
-    "command needs the user's approval in Telegram, so prefer few, clear commands. "
-    "When something is ambiguous or you need a decision, ask the user with the "
-    "AskUserQuestion tool instead of guessing. The user may send extra messages "
-    "while you work; take them into account."
-)
-
 
 # ---------------------------------------------------------------- config
 def load_config() -> tuple[str, str, set[int]]:
@@ -136,29 +140,66 @@ def installed_ocr_langs() -> set[str]:
     return {line.strip() for line in out.splitlines()[1:] if line.strip()}
 
 
-def load_project_agents() -> dict[str, AgentDefinition]:
-    """Load .claude/agents/*.md (frontmatter: name, description, tools, model)."""
+def load_project_agents(agents_dir: Path, names: Iterable[str] | None = None) -> dict[str, AgentDefinition]:
+    """Load .claude/agents/*.md (YAML frontmatter: name, description, tools, model).
+
+    names: load only these agents (None = all). A named agent that is missing or
+    malformed is an error, so a broken deploy fails at start-up, not mid-task.
+    """
+    wanted = set(names) if names is not None else None
     agents: dict[str, AgentDefinition] = {}
-    for path in sorted((PROJECT_DIR / ".claude" / "agents").glob("*.md")):
-        m = re.match(r"^---\n(.*?)\n---\n(.*)$", path.read_text(), re.S)
+    for path in sorted(agents_dir.glob("*.md")):
+        m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", path.read_text(), re.S)
         if not m:
+            log.warning("Skipping %s: no YAML frontmatter", path)
             continue
-        meta = dict(re.findall(r"^(\w+):\s*(.*)$", m.group(1), re.M))
-        name = meta.get("name", path.stem).strip()
-        tools = [t.strip() for t in meta["tools"].split(",")] if meta.get("tools") else None
+        meta = yaml.safe_load(m.group(1)) or {}
+        if not isinstance(meta, dict):
+            raise SystemExit(f"{path}: frontmatter must be a YAML mapping")
+        name = str(meta.get("name") or path.stem).strip()
+        if wanted is not None and name not in wanted:
+            continue
+        tools = meta.get("tools")
+        if isinstance(tools, str):
+            tools = [t.strip() for t in tools.split(",") if t.strip()]
         agents[name] = AgentDefinition(
-            description=meta.get("description", name).strip(),
+            description=str(meta.get("description") or name).strip(),
             prompt=m.group(2).strip(),
-            tools=tools,
-            model=meta.get("model", "inherit").strip() or "inherit",
+            tools=tools or None,
+            model=str(meta.get("model") or "inherit").strip(),
         )
+    missing = (wanted or set()) - agents.keys()
+    if missing:
+        raise SystemExit(f"Agent definition(s) not found in {agents_dir}: {sorted(missing)}")
     return agents
+
+
+def load_sessions() -> dict[int, str]:
+    try:
+        return {int(k): str(v) for k, v in json.loads(STATE_FILE.read_text()).items()}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError):
+        log.warning("Can't read %s; starting without saved conversations", STATE_FILE, exc_info=True)
+        return {}
+
+
+def save_sessions() -> None:
+    """Write atomically (temp file + rename), readable only by the bot user."""
+    try:
+        tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({str(k): v for k, v in sessions.items()}, fh)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        log.warning("Can't save conversations to %s", STATE_FILE, exc_info=True)
 
 
 TOKEN, API_KEY, ALLOWED_USERS = load_config()
 OCR_LANGS = installed_ocr_langs()
-PROJECT_AGENTS = load_project_agents()
-PROJECT_INSTRUCTIONS = (PROJECT_DIR / "CLAUDE.md").read_text() if (PROJECT_DIR / "CLAUDE.md").exists() else ""
+PROJECT_AGENTS = load_project_agents(PROJECT_DIR / ".claude" / "agents", BOT_AGENTS)
+SYSTEM_PROMPT = SYSTEM_PROMPT_FILE.read_text()
 
 
 # ---------------------------------------------------------------- state
@@ -187,7 +228,7 @@ class Waiter:
     selected: set[int] = field(default_factory=set)
 
 
-sessions: dict[int, str] = {}       # chat_id -> Claude session id (memory until /new)
+sessions: dict[int, str] = load_sessions()  # chat_id -> Claude session id (kept until /new)
 jobs: dict[int, Job] = {}           # chat_id -> running job
 waiters: dict[str, Waiter] = {}     # id in button data -> what is waiting for the user
 
@@ -212,7 +253,8 @@ async def send_long(chat, text: str) -> None:
 
 
 def _inside(file_path: str, dirs) -> bool:
-    p = Path(file_path)
+    # expanduser: the tools expand "~", so "~/.claude" must count as outside.
+    p = Path(file_path).expanduser()
     resolved = (p if p.is_absolute() else PROJECT_DIR / p).resolve()
     return any(resolved == d or d in resolved.parents for d in dirs)
 
@@ -223,6 +265,41 @@ def inside_writable_dirs(file_path: str) -> bool:
 
 def inside_project(file_path: str) -> bool:
     return _inside(file_path, (PROJECT_DIR, *WRITABLE_DIRS))
+
+
+def glob_inside_project(pattern: str) -> bool:
+    """Whether a glob pattern can only match inside the project.
+
+    Refuses "..", "~", and absolute or brace alternatives ("{/etc/*,x}") unless
+    the fixed part before the first wildcard is inside the project.
+    """
+    if not pattern:
+        return True
+    if re.search(r"[{,]\s*[/~]", pattern) or pattern.startswith("~"):
+        return False
+    p = Path(pattern)
+    if ".." in p.parts:
+        return False
+    if not p.is_absolute():
+        return True
+    fixed: list[str] = []
+    for part in p.parts:
+        if GLOB_CHARS & set(part):
+            break
+        fixed.append(part)
+    return inside_project(str(Path(*fixed)))
+
+
+def read_allowed(tool_name: str, tool_input: dict) -> bool:
+    """Read-only tools may look anywhere inside the project, nowhere else."""
+    target = str(tool_input.get("file_path") or tool_input.get("path") or ".")
+    if not inside_project(target):
+        return False
+    if tool_name == "Glob":
+        return glob_inside_project(str(tool_input.get("pattern") or ""))
+    if tool_name == "Grep":
+        return glob_inside_project(str(tool_input.get("glob") or ""))
+    return True
 
 
 def chat_waiters(chat_id: int, kind: str | None = None) -> list[tuple[str, Waiter]]:
@@ -272,6 +349,7 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_chat.send_message("Something is still running. /stop it first.")
         return
     sessions.pop(update.effective_chat.id, None)
+    save_sessions()
     await update.effective_chat.send_message("New conversation started.")
 
 
@@ -459,8 +537,7 @@ def make_permission_handler(chat, job: Job):
         # Reading inside the project needs no prompt (Claude Code default); reading
         # outside it (e.g. /proc/self/environ, ~/.claude) is refused outright.
         if tool_name in READ_TOOLS:
-            target = str(tool_input.get("file_path") or tool_input.get("path") or ".")
-            if inside_project(target):
+            if read_allowed(tool_name, tool_input):
                 return PermissionResultAllow(updated_input=tool_input)
             return PermissionResultDeny(message="Reading outside the project folder is not allowed.")
 
@@ -558,13 +635,14 @@ def agent_options(chat, job: Job) -> ClaudeAgentOptions:
         # decides permissions itself (reading the project is free, the rest asks).
         setting_sources=[],
         agents=PROJECT_AGENTS,
-        system_prompt={"type": "preset", "preset": "claude_code",
-                       "append": f"{PROJECT_INSTRUCTIONS}\n\n{TELEGRAM_APPENDIX}"},
+        system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM_PROMPT},
+        disallowed_tools=BOT_DISALLOWED_TOOLS,
         permission_mode="default",
         can_use_tool=make_permission_handler(chat, job),
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keep_stream_open])]},
         resume=sessions.get(chat.id),
         max_turns=60,
+        max_budget_usd=MAX_BUDGET_USD,
         env=env,
     )
 
@@ -596,7 +674,9 @@ async def run_agent(chat, job: Job, first_message: str) -> None:
                                 job.progress = describe_tool_use(block)
                         await chat.send_action(ChatAction.TYPING)
                     elif isinstance(message, ResultMessage):
-                        sessions[chat.id] = message.session_id
+                        if sessions.get(chat.id) != message.session_id:
+                            sessions[chat.id] = message.session_id
+                            save_sessions()
                         cost = message.total_cost_usd
                         if message.subtype == "success":
                             final_text = message.result
@@ -706,8 +786,9 @@ def main() -> None:
     app.add_handler(MessageHandler(new_messages & filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(new_messages & filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
-    log.info("Bot started. Project: %s, model: %s, agents: %s, OCR langs: %s, allowed users: %s",
-             PROJECT_DIR, MODEL, sorted(PROJECT_AGENTS), sorted(OCR_LANGS), sorted(ALLOWED_USERS))
+    log.info("Bot started. Project: %s, model: %s, budget/task: $%.2f, agents: %s, OCR langs: %s, "
+             "allowed users: %s, saved conversations: %d", PROJECT_DIR, MODEL, MAX_BUDGET_USD,
+             sorted(PROJECT_AGENTS), sorted(OCR_LANGS), sorted(ALLOWED_USERS), len(sessions))
     app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
