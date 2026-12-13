@@ -113,10 +113,12 @@ data "aws_ssm_parameters_by_path" "switches" {
 }
 
 locals {
-  server_switch = try(
+  # The provider marks every by-path value sensitive; the switch is a plain
+  # "on"/"off", and outputs depend on it, so drop the marking.
+  server_switch = nonsensitive(try(
     data.aws_ssm_parameters_by_path.switches.values[index(data.aws_ssm_parameters_by_path.switches.names, "${var.ssm_param_prefix}/switches/server")],
     "on",
-  )
+  ))
   server_enabled = lower(trimspace(local.server_switch)) != "off"
 }
 

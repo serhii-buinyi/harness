@@ -44,6 +44,9 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
+        # "shell: bash" = bash -eo pipefail: a failing command inside a pipe
+        # (terraform plan | tee) fails the step.
+        shell: bash
         working-directory: my-project/terraform
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
