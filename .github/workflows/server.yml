@@ -1,0 +1,123 @@
+name: Bot server on/off
+
+# Manual: turn the bot's EC2 server off when you don't need it (it is almost
+# all of the cost), and on again later. Run it from Actions > "Bot server
+# on/off" > Run workflow.
+#
+#   off  destroys the EC2 instance and its disk: uploaded PDFs, their text and
+#        saved chat sessions on the server are deleted. Buckets, IAM roles, the
+#        Terraform state and the code stay, so turning it on is one click.
+#   on   creates a new instance, which installs the latest code from S3 at boot
+#        (takes a few minutes before the bot answers).
+#
+# The choice is stored in the SSM parameter <prefix>/switches/server, which
+# Terraform reads, so pushes to master keep the server off until you turn it on.
+# A full teardown (buckets, roles, state) is done locally with terraform destroy:
+# CI would delete its own deploy role halfway through.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Turn the bot server on or off"
+        type: choice
+        options: ["off", "on"]
+        required: true
+      confirm:
+        description: 'To turn it off, type the environment name (e.g. "dev"): its data is deleted'
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  id-token: write   # GitHub OIDC token -> AWS role
+  contents: read
+
+# Same group as "Deploy bot": never runs at the same time as a deploy.
+concurrency:
+  group: deploy-bot
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    if: github.ref == 'refs/heads/master'   # the AWS role trusts master runs only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: my-project/terraform
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_ENVIRONMENT: ${{ vars.TF_ENVIRONMENT || 'dev' }}
+      TF_WORKSPACE: ${{ vars.TF_ENVIRONMENT == 'prod' && 'default' || vars.TF_ENVIRONMENT || 'dev' }}
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ACTION: ${{ inputs.action }}
+      CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - name: Check confirmation
+        working-directory: .
+        run: |
+          if [ "$ACTION" = "off" ] && [ "$CONFIRM" != "$TF_ENVIRONMENT" ]; then
+            echo "::error::To turn the server off, type \"$TF_ENVIRONMENT\" in the confirm field."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Init
+        run: terraform init -backend-config="envs/$TF_ENVIRONMENT.s3.tfbackend"
+
+      - name: Set the switch
+        run: |
+          prefix=$(sed -nE 's/^ssm_param_prefix *= *"([^"]+)".*/\1/p' "envs/$TF_ENVIRONMENT.tfvars")
+          prefix="${prefix:-/pdf-agent}"
+          aws ssm put-parameter --name "$prefix/switches/server" --type String \
+            --value "$ACTION" --overwrite --output text >/dev/null
+          echo "Set $prefix/switches/server = $ACTION"
+
+      - name: Plan
+        run: |
+          terraform plan -var-file="envs/$TF_ENVIRONMENT.tfvars" -out=tfplan -no-color | tee plan.txt
+          {
+            echo "## Bot server: $ACTION ($TF_ENVIRONMENT)"
+            echo '```'
+            grep -E '^(Plan:|No changes)|will be (created|destroyed)' plan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # "off" may only remove the instance: refuse anything else.
+          if [ "$ACTION" = "off" ]; then
+            other=$(terraform show -json tfplan | jq -r '.resource_changes[]?
+              | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+              | select(.address != "aws_instance.bot[0]") | .address')
+            if [ -n "$other" ]; then
+              # Put the switch back, or the next push would remove the server.
+              prefix=$(sed -nE 's/^ssm_param_prefix *= *"([^"]+)".*/\1/p' "envs/$TF_ENVIRONMENT.tfvars")
+              aws ssm put-parameter --name "${prefix:-/pdf-agent}/switches/server" --type String \
+                --value on --overwrite --output text >/dev/null
+              echo "::error::The plan changes more than the server; refusing (switch reset to on). Run the Deploy bot workflow first. Unexpected: $other"
+              exit 1
+            fi
+          fi
+
+      - name: Apply
+        run: terraform apply -input=false tfplan
+
+      - name: Result
+        run: |
+          id=$(terraform output -raw instance_id)
+          if [ "$ACTION" = "on" ]; then
+            echo "Server $id is starting; the bot answers in a few minutes (first boot installs packages)." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Server removed. Turn it on again with this workflow (action: on)." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

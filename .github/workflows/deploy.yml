@@ -238,6 +238,10 @@ jobs:
           VERSION: ${{ steps.upload.outputs.version }}
         run: |
           ids="$INSTANCE_ID"
+          if [ -z "$ids" ]; then
+            echo "::notice::The bot server is switched off; the new code is in S3 and is installed when the server is turned on (workflow \"Bot server on/off\")."
+            exit 0
+          fi
           state=$(aws ec2 describe-instances --instance-ids "$ids" \
             --query 'Reservations[0].Instances[0].State.Name' --output text)
           [ "$state" = "running" ] || { echo "::error::Instance $ids is $state, not running"; exit 1; }
