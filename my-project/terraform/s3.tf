@@ -102,10 +102,10 @@ resource "aws_s3_object" "code" {
   etag        = data.archive_file.code.output_md5
 
   # Terraform uploads the first version only. After that GitHub Actions owns
-  # this object (each push to master uploads a new version), so Terraform must
-  # not overwrite it with the local copy.
+  # this object (each push to master uploads a new, untagged version), so
+  # Terraform must not overwrite it with the local copy or re-tag it.
   lifecycle {
-    ignore_changes = [source, source_hash, etag]
+    ignore_changes = [source, source_hash, etag, tags, tags_all]
   }
 
   depends_on = [

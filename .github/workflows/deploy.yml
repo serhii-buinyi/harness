@@ -192,19 +192,32 @@ jobs:
       && contains(fromJSON('["success","skipped"]'), needs.infra-apply.result)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      CODE_BUCKET: ${{ vars.CODE_BUCKET }}
-      DEPLOY_DOCUMENT: ${{ vars.DEPLOY_DOCUMENT }}
-      BOT_NAME_TAG: ${{ vars.BOT_NAME_TAG }}
+    env: *tf_env
     steps:
       - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
 
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+
+      # Bucket, instance and deploy document come from the Terraform state
+      # (after any apply above), so they need no GitHub variables.
+      - name: Read Terraform outputs
+        working-directory: my-project/terraform
+        run: |
+          terraform init -backend-config="envs/$TF_ENVIRONMENT.s3.tfbackend" >/dev/null
+          {
+            echo "CODE_BUCKET=$(terraform output -raw code_bucket)"
+            echo "DEPLOY_DOCUMENT=$(terraform output -raw deploy_document)"
+            echo "INSTANCE_ID=$(terraform output -raw instance_id)"
+          } | tee -a "$GITHUB_ENV"
 
       - name: Build code zip
         run: |
@@ -224,11 +237,11 @@ jobs:
         env:
           VERSION: ${{ steps.upload.outputs.version }}
         run: |
-          ids=$(aws ec2 describe-instances \
-            --filters "Name=tag:Name,Values=$BOT_NAME_TAG" Name=instance-state-name,Values=running \
-            --query 'Reservations[].Instances[].InstanceId' --output text)
-          [ -n "$ids" ] || { echo "::error::No running instance tagged Name=$BOT_NAME_TAG"; exit 1; }
-          echo "Instances: $ids"
+          ids="$INSTANCE_ID"
+          state=$(aws ec2 describe-instances --instance-ids "$ids" \
+            --query 'Reservations[0].Instances[0].State.Name' --output text)
+          [ "$state" = "running" ] || { echo "::error::Instance $ids is $state, not running"; exit 1; }
+          echo "Instance: $ids"
 
           # A new or replaced instance needs a few minutes before SSM can reach it.
           for id in $ids; do
