@@ -6,5 +6,5 @@ instance_type       = "t3.small" # cheaper for dev; OCR is slower
 allowed_account_ids = ["356240508765"]
 
 # GitHub repository allowed to deploy (owner/name); only its master branch can.
-github_repo   = "REPLACE_WITH_OWNER/REPO"
+github_repo   = "serhii-buinyi/harness"
 github_branch = "master"

@@ -1,14 +1,21 @@
 name: Deploy bot
 
-# Deploys the bot code to the server on every push to master.
+# Deploys the bot code (my-project/) to the server on every push to master.
 # Other branches never deploy: the job is skipped here, and AWS itself only
 # lets runs of refs/heads/master assume the deploy role (terraform/github.tf).
 on:
   push:
     branches: [master]
-    paths-ignore:
-      - "terraform/**"
+    paths:
+      - "my-project/**"
+      - "!my-project/terraform/**"      # infra is applied with Terraform, not here
+      - ".github/workflows/deploy.yml"
   workflow_dispatch: {}
+
+# The project lives in my-project/ inside this repository.
+defaults:
+  run:
+    working-directory: my-project
 
 permissions:
   id-token: write   # GitHub OIDC token -> AWS role, no stored AWS keys
