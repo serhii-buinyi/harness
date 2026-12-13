@@ -115,12 +115,6 @@ variable "github_branch" {
   default     = "master"
 }
 
-variable "github_infra_environment" {
-  description = "GitHub environment that gates Terraform apply from Actions (give it required reviewers). Empty = \"<environment>-infra\"."
-  type        = string
-  default     = ""
-}
-
 variable "github_oidc_provider_arn" {
   description = "ARN of an existing GitHub OIDC provider in this account (there can be only one). Empty = create it."
   type        = string

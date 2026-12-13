@@ -35,11 +35,6 @@ output "github_variables" {
     "gh variable set CODE_BUCKET --body '${aws_s3_bucket.code.bucket}'",
     "gh variable set DEPLOY_DOCUMENT --body '${aws_ssm_document.deploy.name}'",
     "gh variable set BOT_NAME_TAG --body '${local.name}-bot'",
-    "gh variable set AWS_TF_PLAN_ROLE_ARN --body '${aws_iam_role.github_tf_plan[0].arn}'",
-    "gh variable set AWS_TF_APPLY_ROLE_ARN --body '${aws_iam_role.github_tf_apply[0].arn}'",
     "gh variable set TF_ENVIRONMENT --body '${var.environment}'",
-    "gh variable set TF_INFRA_ENVIRONMENT --body '${local.github_infra_environment}'",
-    "gh variable set TF_STATE_BUCKET --body '<your state bucket, from backend.s3.tfbackend>'",
-    "Create the GitHub environment '${local.github_infra_environment}' with yourself as required reviewer: Settings > Environments > New environment",
   ] : ["Set github_repo in envs/<env>.tfvars to enable GitHub deploys."]
 }

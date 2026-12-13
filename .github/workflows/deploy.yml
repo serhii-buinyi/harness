@@ -2,16 +2,15 @@ name: Deploy bot
 
 # On every push to master:
 #   check        tests and linters
-#   infra-plan   terraform plan with a read-only role; the plan is shown in the
-#                run summary (replaced/destroyed resources first)
-#   infra-apply  only if the plan has changes. Runs in the GitHub environment
-#                vars.TF_INFRA_ENVIRONMENT, which must require a reviewer: you read
-#                the plan, then approve. Only jobs in that environment can assume
-#                the apply role (terraform/github_terraform.tf).
+#   infra-plan   terraform plan; the plan is shown in the run summary
+#                (replaced/destroyed resources first)
+#   infra-apply  only if the plan has changes; applies exactly that plan. Runs in
+#                the GitHub environment "<env>-infra": add yourself as a required
+#                reviewer there (Settings > Environments) to approve each apply.
 #   deploy       uploads the bot code and deploys it to the server over SSM.
+# All jobs use one AWS role, vars.AWS_DEPLOY_ROLE_ARN (terraform/github.tf).
 # Other branches never deploy: the jobs are skipped here, and AWS itself only
-# lets master runs (or the protected environment) assume the roles.
-# The infra jobs are skipped until vars.AWS_TF_PLAN_ROLE_ARN is set.
+# lets runs of master assume the role.
 on:
   push:
     branches: [master]
@@ -62,7 +61,7 @@ jobs:
 
   infra-plan:
     needs: check
-    if: github.ref == 'refs/heads/master' && vars.AWS_TF_PLAN_ROLE_ARN != ''
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -70,10 +69,9 @@ jobs:
         working-directory: my-project/terraform
     env: &tf_env
       AWS_REGION: ${{ vars.AWS_REGION }}
-      TF_ENVIRONMENT: ${{ vars.TF_ENVIRONMENT }}
-      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_ENVIRONMENT: ${{ vars.TF_ENVIRONMENT || 'dev' }}
       # prod lives in the default workspace, other environments in their own.
-      TF_WORKSPACE: ${{ vars.TF_ENVIRONMENT == 'prod' && 'default' || vars.TF_ENVIRONMENT }}
+      TF_WORKSPACE: ${{ vars.TF_ENVIRONMENT == 'prod' && 'default' || vars.TF_ENVIRONMENT || 'dev' }}
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"
     outputs:
@@ -86,20 +84,15 @@ jobs:
           terraform_version: "1.17.3"
           terraform_wrapper: false
 
-      - name: Sign in to AWS (read-only)
+      - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_TF_PLAN_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Init
-        run: &tf_init |
-          terraform init \
-            -backend-config="bucket=$TF_STATE_BUCKET" \
-            -backend-config="key=my-project/terraform.tfstate" \
-            -backend-config="region=$AWS_REGION" \
-            -backend-config="encrypt=true" \
-            -backend-config="use_lockfile=true"
+        # State bucket and key per environment: envs/<env>.s3.tfbackend.
+        run: &tf_init terraform init -backend-config="envs/$TF_ENVIRONMENT.s3.tfbackend"
 
       - name: Format and validate
         run: |
@@ -155,8 +148,8 @@ jobs:
     if: needs.infra-plan.outputs.changes == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # Protected environment: the job waits here until a reviewer approves.
-    environment: ${{ vars.TF_INFRA_ENVIRONMENT }}
+    # With a required reviewer on this environment the job waits for approval.
+    environment: ${{ format('{0}-infra', vars.TF_ENVIRONMENT || 'dev') }}
     defaults:
       run:
         working-directory: my-project/terraform
@@ -169,10 +162,10 @@ jobs:
           terraform_version: "1.17.3"
           terraform_wrapper: false
 
-      - name: Sign in to AWS (apply)
+      - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_TF_APPLY_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - uses: actions/download-artifact@v4
