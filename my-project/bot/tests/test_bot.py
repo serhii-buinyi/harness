@@ -190,3 +190,97 @@ def test_corrupt_session_file_is_ignored(tmp_path, monkeypatch):
     state.write_text("{not json")
     monkeypatch.setattr(bot, "STATE_FILE", state)
     assert bot.load_sessions() == {}
+
+
+# ------------------------------------------------------------------ introduction
+@pytest.mark.parametrize("text", ["hi", "Hi!", "hello", "help", "who are you?", "What can you do",
+                                  "привіт", "Что ты умеешь?", "start"])
+def test_greetings_get_the_builtin_intro(text):
+    assert bot.INTRO_RE.match(text)
+
+
+@pytest.mark.parametrize("text", ["hi, summarise the PDF", "help me translate page 2",
+                                  "what are the dates in this contract?", "stop"])
+def test_real_requests_go_to_the_agent(text):
+    assert not bot.INTRO_RE.match(text)
+
+
+def test_intro_suggests_uploads_and_questions():
+    text = bot.intro_text()
+    assert "PDF" in text and "contracts" in text and "Summarise" in text and "/new" in text
+
+
+# ------------------------------------------------------------------ API errors
+def test_out_of_credits_is_explained():
+    text = bot.api_error_text("billing_error", "Credit balance is too low")
+    assert "out of credits" in text and "console.anthropic.com" in text and "send a PDF" in text
+
+
+@pytest.mark.parametrize("kind,needle", [("authentication_failed", "invalid"),
+                                         ("rate_limit", "minute"),
+                                         ("server_error", "temporarily")])
+def test_other_api_errors_are_explained(kind, needle):
+    assert needle in bot.api_error_text(kind, "x")
+
+
+class FakeClient:
+    """Plays back the messages the SDK sent when the account had no credits."""
+
+    def __init__(self, messages):
+        self.messages = messages
+
+    def __call__(self, options):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def query(self, prompt):
+        pass
+
+    async def receive_response(self):
+        for m in self.messages:
+            yield m
+
+
+class TypingChat(FakeChat):
+    async def send_action(self, *_):
+        pass
+
+
+def test_api_error_is_reported_once_and_not_as_done(monkeypatch):
+    from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+    messages = [
+        AssistantMessage(content=[TextBlock(text="Credit balance is too low")],
+                         model="<synthetic>", error="billing_error"),
+        ResultMessage(subtype="success", duration_ms=1, duration_api_ms=0, is_error=True,
+                      num_turns=1, session_id="s1", total_cost_usd=0.0,
+                      result="Credit balance is too low"),
+    ]
+    monkeypatch.setattr(bot, "ClaudeSDKClient", FakeClient(messages))
+    monkeypatch.setattr(bot, "save_sessions", lambda: None)
+    chat = TypingChat()
+    asyncio.run(bot.run_agent(chat, bot.Job(kind="agent", title="hi"), "hi"))
+    assert len(chat.sent) == 1, chat.sent
+    assert "out of credits" in chat.sent[0]
+    assert not any("Done" in m or m == "Credit balance is too low" for m in chat.sent)
+
+
+def test_normal_reply_still_ends_with_done(monkeypatch):
+    from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+    messages = [
+        AssistantMessage(content=[TextBlock(text="Hello! Send me a PDF.")], model="m"),
+        ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+                      num_turns=1, session_id="s2", total_cost_usd=0.01,
+                      result="Hello! Send me a PDF."),
+    ]
+    monkeypatch.setattr(bot, "ClaudeSDKClient", FakeClient(messages))
+    monkeypatch.setattr(bot, "save_sessions", lambda: None)
+    chat = TypingChat()
+    asyncio.run(bot.run_agent(chat, bot.Job(kind="agent", title="hi"), "hi"))
+    assert chat.sent[0] == "Hello! Send me a PDF."
+    assert chat.sent[-1].startswith("✔️ Done")
+    assert len(chat.sent) == 2

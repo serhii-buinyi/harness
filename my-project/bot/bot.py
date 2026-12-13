@@ -110,6 +110,14 @@ READ_TOOLS = {"Read", "Glob", "Grep", "LS"}  # free inside the project, refused 
 GLOB_CHARS = set("*?[{")
 STOP_WORDS = {"stop", "cancel", "стоп"}
 STATUS_WORDS = {"status", "status?", "статус"}
+# Greetings and "what are you" get the built-in introduction: instant, free,
+# and it works even when the Anthropic API is unavailable (e.g. no credits).
+INTRO_RE = re.compile(
+    r"^\s*(hi|hii+|hello|hey|yo|start|help|menu|info|about|"
+    r"who are you|what are you|what can you do|what do you do|"
+    r"привіт|привет|вітаю|добрий день|добрый день|здравствуйте|допомога|помощь|"
+    r"хто ти|що ти|що ти вмієш|кто ты|что ты|что ты умеешь)[\s!?.,)]*$",
+    re.IGNORECASE)
 
 # ---------------------------------------------------------------- config
 def load_config() -> tuple[str, str, set[int]]:
@@ -329,13 +337,49 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"Not allowed. Your Telegram user ID is {update.effective_user.id}; "
             "ask the owner to add it. (Only private chats are supported.)")
         return
-    langs = ", ".join(sorted(OCR_LANGS - {"osd"})) or "unknown"
-    await update.effective_chat.send_message(
-        "Send me a PDF and I'll return its text. Caption = OCR language for scanned "
-        f"pages (installed: {langs}), e.g. ukr+eng. Add \"ocr\" to force OCR.\n"
-        "Or write a task for the agent. You can keep writing while it works.\n\n"
+    await update.effective_chat.send_message(intro_text())
+
+
+def intro_text() -> str:
+    langs = ", ".join(sorted(OCR_LANGS - {"osd"})) or "eng"
+    return (
+        "👋 I'm a PDF assistant: a Claude AI agent running on a private server.\n\n"
+        "📄 Send me a PDF (up to 20 MB) and I'll return its text. Scanned pages are "
+        "recognised with OCR. Put the language in the caption, e.g. ukr+eng "
+        f"(installed: {langs}); add \"ocr\" to force OCR on every page.\n\n"
+        "Good things to upload:\n"
+        "• scanned documents, letters, certificates\n"
+        "• contracts and agreements\n"
+        "• invoices, receipts, bank statements\n"
+        "• forms, reports, articles, book chapters\n\n"
+        "💬 Then ask me about it, for example:\n"
+        "• \"Summarise it in 5 points\"\n"
+        "• \"Find all dates, amounts and names\"\n"
+        "• \"Translate page 2 into English\"\n"
+        "• \"What are my obligations under this contract?\"\n"
+        "• \"Compare it with the previous PDF\"\n\n"
+        "Every command I want to run needs your OK (Approve / Deny buttons), and you "
+        "can keep writing while I work.\n\n"
         "/stop - cancel what is running\n/status - show progress\n"
-        "/new - start a new conversation\n/id - show your Telegram user ID")
+        "/new - start a new conversation\n/id - your Telegram user ID")
+
+
+def api_error_text(kind: str | None, detail: str | None) -> str:
+    """A clear message for a failed Claude API call (the user can't act on raw API text)."""
+    detail = (detail or "").strip()
+    low = f"{kind or ''} {detail}".lower()
+    if "billing" in low or "credit balance" in low:
+        return ("⚠️ The bot's Anthropic API account is out of credits, so I can't answer "
+                "right now. The owner needs to add credits at console.anthropic.com → "
+                "Settings → Billing.\n\nPDF to text still works: just send a PDF.")
+    if "authentication" in low or "401" in low or "invalid x-api-key" in low:
+        return ("⚠️ The bot's Anthropic API key is invalid or revoked. The owner needs to "
+                "update it.\n\nPDF to text still works: just send a PDF.")
+    if "rate_limit" in low or "429" in low:
+        return "⚠️ Too many requests to the Claude API right now. Try again in a minute."
+    if "overloaded" in low or "529" in low or "server_error" in low or "5xx" in low:
+        return "⚠️ The Claude API is temporarily unavailable. Try again in a few minutes."
+    return f"⚠️ Claude API error{f' ({kind})' if kind else ''}: {detail[:500] or 'no details'}"
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -657,6 +701,7 @@ async def run_agent(chat, job: Job, first_message: str) -> None:
     prompt = first_message
     last_sent = ""
     cost = None
+    api_error: tuple[str | None, str | None] | None = None  # (kind, detail)
     try:
         async with ClaudeSDKClient(options=agent_options(chat, job)) as client:
             job.client = client
@@ -665,7 +710,11 @@ async def run_agent(chat, job: Job, first_message: str) -> None:
                 await client.query(prompt)
                 final_text = None
                 async for message in client.receive_response():
-                    if isinstance(message, AssistantMessage):
+                    if isinstance(message, AssistantMessage) and message.error:
+                        # The API call failed; its text is the raw error, not a reply.
+                        text = " ".join(b.text for b in message.content if isinstance(b, TextBlock))
+                        api_error = (str(message.error), text)
+                    elif isinstance(message, AssistantMessage):
                         for block in message.content:
                             if isinstance(block, TextBlock) and block.text.strip() and not job.stopping:
                                 await send_long(chat, block.text)   # progress the agent reports
@@ -678,12 +727,18 @@ async def run_agent(chat, job: Job, first_message: str) -> None:
                             sessions[chat.id] = message.session_id
                             save_sessions()
                         cost = message.total_cost_usd
-                        if message.subtype == "success":
+                        if message.is_error and (api_error or message.api_error_status):
+                            api_error = api_error or (str(message.api_error_status), message.result)
+                        elif message.subtype == "success" and not message.is_error:
                             final_text = message.result
                         elif not job.stopping:
                             final_text = f"The agent stopped: {message.subtype}. {' '.join(message.errors or [])}"
                 if job.stopping:
                     await chat.send_message("Stopped. The conversation is kept: write to continue, or /new.")
+                    return
+                if api_error:
+                    log.warning("Claude API error: %s %s", *api_error)
+                    await chat.send_message(api_error_text(*api_error))
                     return
                 if final_text and final_text.strip() != last_sent:
                     await send_long(chat, final_text)
@@ -725,6 +780,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _, waiter = open_questions[0]
         waiter.future.set_result(text)
         await chat.send_message(f"➡️ {text}")
+        return
+
+    if not job and INTRO_RE.match(text):
+        await chat.send_message(intro_text())
         return
 
     if job:
