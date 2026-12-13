@@ -99,9 +99,35 @@ data "aws_ami" "ubuntu" {
 
 # ---------------------------------------------------------------------------
 # Instance
+#
+# On/off switch: SSM parameter <ssm_param_prefix>/switches/server = "off"
+# removes the instance (its disk and data go with it); "on" or no parameter
+# keeps it. Set by the manual GitHub workflow "Bot server on/off"
+# (.github/workflows/server.yml), so pushes to master don't recreate a server
+# that was turned off. Everything else (buckets, roles, state) stays.
 # ---------------------------------------------------------------------------
 
+data "aws_ssm_parameters_by_path" "switches" {
+  path            = "${var.ssm_param_prefix}/switches"
+  with_decryption = false
+}
+
+locals {
+  server_switch = try(
+    data.aws_ssm_parameters_by_path.switches.values[index(data.aws_ssm_parameters_by_path.switches.names, "${var.ssm_param_prefix}/switches/server")],
+    "on",
+  )
+  server_enabled = lower(trimspace(local.server_switch)) != "off"
+}
+
+moved {
+  from = aws_instance.bot
+  to   = aws_instance.bot[0]
+}
+
 resource "aws_instance" "bot" {
+  count = local.server_enabled ? 1 : 0
+
   ami                         = data.aws_ami.ubuntu.id
   instance_type               = var.instance_type
   subnet_id                   = sort(data.aws_subnets.default.ids)[0]
@@ -155,7 +181,7 @@ resource "aws_instance" "bot" {
 
     # Canonical publishes new AMIs often; without this every new image would
     # replace the instance on the next apply. The AMI is picked at creation;
-    # to move to a newer image, run: terraform apply -replace=aws_instance.bot
+    # to move to a newer image, run: terraform apply -replace='aws_instance.bot[0]'
     ignore_changes = [ami]
   }
 

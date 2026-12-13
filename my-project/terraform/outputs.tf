@@ -1,11 +1,11 @@
 output "instance_id" {
-  description = "ID of the bot EC2 instance."
-  value       = aws_instance.bot.id
+  description = "ID of the bot EC2 instance; empty while the server is switched off."
+  value       = try(aws_instance.bot[0].id, "")
 }
 
 output "ssm_start_session" {
   description = "Open a shell on the instance via Session Manager (needs the session-manager-plugin locally)."
-  value       = "aws ssm start-session --region ${var.aws_region} --target ${aws_instance.bot.id}"
+  value       = local.server_enabled ? "aws ssm start-session --region ${var.aws_region} --target ${aws_instance.bot[0].id}" : "The server is off (switches/server = off)."
 }
 
 output "logs_hint" {
@@ -39,4 +39,9 @@ output "github_variables" {
 output "deploy_document" {
   description = "SSM document that deploys a code version on the bot (used by the GitHub deploy job)."
   value       = aws_ssm_document.deploy.name
+}
+
+output "server_enabled" {
+  description = "Whether the bot server exists (SSM switch <prefix>/switches/server)."
+  value       = local.server_enabled
 }
