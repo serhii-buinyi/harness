@@ -22,11 +22,6 @@ on:
         type: choice
         options: ["off", "on"]
         required: true
-      confirm:
-        description: 'To turn it off, type the environment name (e.g. "dev"): its data is deleted'
-        type: string
-        required: false
-        default: ""
 
 permissions:
   id-token: write   # GitHub OIDC token -> AWS role
@@ -55,16 +50,7 @@ jobs:
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"
       ACTION: ${{ inputs.action }}
-      CONFIRM: ${{ inputs.confirm }}
     steps:
-      - name: Check confirmation
-        working-directory: .
-        run: |
-          if [ "$ACTION" = "off" ] && [ "$CONFIRM" != "$TF_ENVIRONMENT" ]; then
-            echo "::error::To turn the server off, type \"$TF_ENVIRONMENT\" in the confirm field."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
 
       - uses: hashicorp/setup-terraform@v3
