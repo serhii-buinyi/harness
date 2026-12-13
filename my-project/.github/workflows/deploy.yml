@@ -1,0 +1,106 @@
+name: Deploy bot
+
+# Deploys the bot code to the server on every push to master.
+# Other branches never deploy: the job is skipped here, and AWS itself only
+# lets runs of refs/heads/master assume the deploy role (terraform/github.tf).
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "terraform/**"
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write   # GitHub OIDC token -> AWS role, no stored AWS keys
+  contents: read
+
+concurrency:
+  group: deploy-bot
+  cancel-in-progress: false   # never interrupt a deploy halfway
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # same as Ubuntu 24.04 on the server
+
+      - name: Install dependencies
+        run: pip install -r bot/requirements.txt
+
+      - name: Check Python
+        run: |
+          python -m py_compile bot/bot.py
+          TELEGRAM_BOT_TOKEN=0:ci ALLOWED_USER_IDS=1 python -c "import sys; sys.path.insert(0, 'bot'); import bot"
+
+      - name: Check shell scripts
+        run: |
+          bash -n scripts/pdf2txt.sh
+          shellcheck -S error scripts/pdf2txt.sh
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      CODE_BUCKET: ${{ vars.CODE_BUCKET }}
+      DEPLOY_DOCUMENT: ${{ vars.DEPLOY_DOCUMENT }}
+      BOT_NAME_TAG: ${{ vars.BOT_NAME_TAG }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Build code zip
+        run: |
+          echo "$GITHUB_SHA" > REVISION
+          zip -qr code.zip bot/bot.py bot/requirements.txt scripts CLAUDE.md .claude/agents REVISION
+          unzip -l code.zip
+
+      - name: Upload to S3
+        id: upload
+        run: |
+          version=$(aws s3api put-object --bucket "$CODE_BUCKET" --key code/my-project.zip \
+            --body code.zip --query VersionId --output text)
+          echo "S3 version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy on the server
+        env:
+          VERSION: ${{ steps.upload.outputs.version }}
+        run: |
+          ids=$(aws ec2 describe-instances \
+            --filters "Name=tag:Name,Values=$BOT_NAME_TAG" Name=instance-state-name,Values=running \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          [ -n "$ids" ] || { echo "::error::No running instance tagged Name=$BOT_NAME_TAG"; exit 1; }
+          echo "Instances: $ids"
+
+          # shellcheck disable=SC2086  # $ids is a space-separated list on purpose
+          cid=$(aws ssm send-command --document-name "$DEPLOY_DOCUMENT" --instance-ids $ids \
+            --parameters "version=$VERSION" --comment "GitHub ${GITHUB_SHA::7} by $GITHUB_ACTOR" \
+            --query Command.CommandId --output text)
+          echo "SSM command: $cid"
+
+          for _ in $(seq 1 90); do
+            pending=$(aws ssm list-command-invocations --command-id "$cid" \
+              --query "length(CommandInvocations[?contains(['Pending','InProgress','Delayed'], Status)])" --output text)
+            count=$(aws ssm list-command-invocations --command-id "$cid" --query "length(CommandInvocations)" --output text)
+            [ "$count" -gt 0 ] && [ "$pending" = "0" ] && break
+            sleep 10
+          done
+
+          aws ssm list-command-invocations --command-id "$cid" --details \
+            --query 'CommandInvocations[].[InstanceId,Status,CommandPlugins[0].Output]' --output text
+          failed=$(aws ssm list-command-invocations --command-id "$cid" \
+            --query "length(CommandInvocations[?Status!='Success'])" --output text)
+          [ "$failed" = "0" ] || { echo "::error::Deploy failed on $failed instance(s); see the output above"; exit 1; }
+          echo "Deployed ${GITHUB_SHA::7}"

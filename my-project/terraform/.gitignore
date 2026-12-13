@@ -1,0 +1,20 @@
+# Provider plugins and local state
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Variable files may hold environment-specific values; commit only the example
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+# Per-environment settings hold no secrets (only region, names, account IDs)
+!envs/*.tfvars
+
+# Code archive built by archive_file
+.build/
+
+# Saved plans
+*.tfplan
+tfplan

@@ -1,0 +1,21 @@
+# Data and local environments
+input/
+output/
+.venv/
+**/.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Terraform (see also terraform/.gitignore)
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfstate.d/
+terraform/.build/
+terraform/tfplan
+.DS_Store

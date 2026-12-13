@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(ls:*)",
+      "Bash(cat:*)",
+      "Bash(terraform -chdir=terraform fmt:*)",
+      "Bash(terraform -chdir=terraform validate)",
+      "Bash(terraform -chdir=terraform plan:*)"
+    ],
+    "deny": [
+      "Bash(terraform -chdir=terraform apply:*)",
+      "Bash(terraform -chdir=terraform destroy:*)",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/*.tfstate)",
+      "Read(./**/*.tfstate.backup)"
+    ]
+  },
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
+  }
+}

@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars and edit. terraform.tfvars is gitignored.
+# No secrets belong here: the bot token, Anthropic key and allowed user IDs
+# live in SSM Parameter Store and are created by hand (see the outputs).
+
+owner = "your-name-or-team"
+
+# aws_region       = "us-east-1"
+# project          = "pdf-agent"
+# environment      = "prod"
+# instance_type    = "t3.medium"
+# root_volume_gb   = 30
+# ssm_param_prefix = "/pdf-agent"
+# tesseract_langs  = ["ukr", "rus"]

@@ -1,0 +1,261 @@
+#!/bin/bash
+# Rendered by Terraform (templatefile): every dollar-brace below is a template
+# variable; bash variables are written as $VAR without braces.
+# A change to this file replaces the instance (user_data_replace_on_change).
+# Code changes do NOT: GitHub Actions deploys them in place with
+# /usr/local/sbin/pdf-agent-deploy (see .github/workflows/deploy.yml).
+#
+# Security layout:
+# - The code (/opt/pdf-agent/my-project) and the venv (/opt/pdf-agent/venv) are
+#   owned by root and read-only to the `agent` user.
+# - Data lives in /var/lib/pdf-agent/{input,output} (symlinked into the project),
+#   so deploys never touch it and it survives code updates.
+# - Secrets are fetched from SSM by a root-only unit into /run/pdf-agent/env
+#   (0600 root). systemd passes them to the bot, which drops them from its own
+#   environment at start-up.
+# - The bot's unit cannot reach the instance metadata service, so nothing the
+#   agent runs can get the instance role's AWS credentials.
+set -euxo pipefail
+exec > >(tee -a /var/log/user-data.log) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+AWS_REGION="${aws_region}"
+APP_HOME="${app_home}"
+PROJECT_DIR="${project_dir}"
+VENV="${venv_dir}"
+APT="apt-get -o DPkg::Lock::Timeout=600"
+
+# --- OS packages ------------------------------------------------------------
+$APT update -y
+$APT install -y --no-install-recommends \
+  poppler-utils tesseract-ocr ${tesseract_packages} \
+  python3-venv python3-pip unzip curl ca-certificates bubblewrap
+
+# --- Sandbox for the agent's shell commands -------------------------------------
+# Claude Code runs the agent's commands inside bubblewrap so they can't see the
+# API key (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB). Ubuntu 24.04 blocks unprivileged
+# user namespaces (kernel.apparmor_restrict_unprivileged_userns=1) unless the
+# program has an AppArmor profile that allows them. This is Ubuntu's documented
+# per-program exception; the system-wide restriction stays on.
+cat > /etc/apparmor.d/bwrap <<'AA'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+AA
+apparmor_parser -r /etc/apparmor.d/bwrap
+
+# --- AWS CLI v2 (official installer; used by root only) ----------------------
+tmp="$(mktemp -d)"
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "$tmp/awscliv2.zip"
+unzip -q "$tmp/awscliv2.zip" -d "$tmp"
+"$tmp/aws/install" --update
+rm -rf "$tmp"
+/usr/local/bin/aws --version
+
+# --- Service user ------------------------------------------------------------
+if ! id agent >/dev/null 2>&1; then
+  useradd --system --create-home --home-dir "$APP_HOME" --shell /usr/sbin/nologin agent
+fi
+chown agent:agent "$APP_HOME"
+chmod 700 "$APP_HOME"
+
+# --- Deploy script: used here for the first install and by GitHub Actions ------
+cat > /usr/local/sbin/pdf-agent-deploy <<'SCRIPT'
+#!/bin/bash
+# Deploys the code zip from S3 (latest, or the given S3 version id), restarts
+# the bot and checks it starts. Rolls back to the previous code if it doesn't.
+# Usage: pdf-agent-deploy [s3-version-id]
+set -euo pipefail
+REGION="${aws_region}"
+BUCKET="${bucket}"
+KEY="${code_key}"
+APP="${project_dir}"
+VENV="${venv_dir}"
+DATA="${app_home}"
+BASE="$(dirname "$APP")"
+VERSION="$${1:-}"
+
+exec 9>/run/pdf-agent-deploy.lock
+flock -n 9 || { echo "ERROR: another deploy is running"; exit 1; }
+[[ -z "$VERSION" || "$VERSION" =~ ^[A-Za-z0-9._-]{1,1024}$ ]] || { echo "ERROR: bad version id"; exit 1; }
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+echo "==> Downloading s3://$BUCKET/$KEY $VERSION"
+if [[ -n "$VERSION" ]]; then
+  /usr/local/bin/aws s3api get-object --region "$REGION" --bucket "$BUCKET" --key "$KEY" --version-id "$VERSION" "$tmp/code.zip" >/dev/null
+else
+  /usr/local/bin/aws s3api get-object --region "$REGION" --bucket "$BUCKET" --key "$KEY" "$tmp/code.zip" >/dev/null
+fi
+
+new="$BASE/my-project.new"
+rm -rf "$new"
+mkdir -p "$new"
+unzip -q "$tmp/code.zip" -d "$new"
+for f in bot/bot.py bot/requirements.txt scripts/pdf2txt.sh; do
+  [[ -f "$new/$f" ]] || { echo "ERROR: $f missing from the code zip"; exit 1; }
+done
+[[ -f "$new/REVISION" ]] && echo "==> Revision: $(cat "$new/REVISION")"
+
+echo "==> Python packages"
+[[ -x "$VENV/bin/python" ]] || python3 -m venv "$VENV"
+"$VENV/bin/pip" install -q --disable-pip-version-check -r "$new/bot/requirements.txt"
+"$VENV/bin/python" -m py_compile "$new/bot/bot.py"
+bash -n "$new/scripts/pdf2txt.sh"
+
+echo "==> Installing code"
+mkdir -p "$DATA/input" "$DATA/output"
+chown agent:agent "$DATA/input" "$DATA/output"
+chmod 750 "$DATA/input" "$DATA/output"
+rm -rf "$new/input" "$new/output"
+ln -s "$DATA/input" "$new/input"
+ln -s "$DATA/output" "$new/output"
+chown -R root:root "$new"
+find "$new" -type d -exec chmod 755 {} +
+find "$new" -type f -exec chmod 644 {} +
+chmod 755 "$new"/scripts/*.sh
+rm -rf "$BASE/my-project.prev"
+[[ -d "$APP" ]] && mv "$APP" "$BASE/my-project.prev"
+mv "$new" "$APP"
+
+# First install: the unit doesn't exist yet; user_data creates and starts it.
+systemctl cat pdf-agent.service >/dev/null 2>&1 || { echo "==> Installed (service not set up yet)"; exit 0; }
+
+healthy() {
+  local since="$1"
+  sleep 25
+  systemctl is-active --quiet pdf-agent.service \
+    && journalctl -u pdf-agent.service --since "$since" --no-pager -o cat | grep -q "Application started"
+}
+
+echo "==> Restarting the bot (running tasks are interrupted)"
+since="$(date '+%Y-%m-%d %H:%M:%S')"
+systemctl restart pdf-agent.service
+if healthy "$since"; then
+  echo "==> Deployed and healthy"
+  exit 0
+fi
+
+echo "ERROR: the bot did not start. Last log lines:"
+journalctl -u pdf-agent.service --since "$since" --no-pager -o cat | tail -n 30
+if [[ -d "$BASE/my-project.prev" ]]; then
+  echo "==> Rolling back to the previous code"
+  rm -rf "$BASE/my-project.failed"
+  mv "$APP" "$BASE/my-project.failed"
+  mv "$BASE/my-project.prev" "$APP"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  systemctl restart pdf-agent.service
+  healthy "$since" && echo "==> Rolled back; the previous version is running" \
+    || echo "ERROR: the previous version does not start either"
+fi
+exit 1
+SCRIPT
+chmod 700 /usr/local/sbin/pdf-agent-deploy
+
+# First install of the code (latest version in S3).
+/usr/local/sbin/pdf-agent-deploy
+
+# --- Secrets loader (root only) ----------------------------------------------------
+cat > /usr/local/sbin/pdf-agent-secrets <<'SCRIPT'
+#!/bin/bash
+# Reads the bot's secrets from SSM Parameter Store into a root-only env file.
+set -euo pipefail
+REGION="${aws_region}"
+PREFIX="${ssm_param_prefix}"
+get() {
+  /usr/local/bin/aws ssm get-parameter --region "$REGION" --name "$PREFIX/$1" \
+    --with-decryption --query Parameter.Value --output text
+}
+token="$(get telegram_bot_token)"
+api_key="$(get anthropic_api_key)"
+allowed="$(get allowed_user_ids)"
+umask 077
+mkdir -p /run/pdf-agent
+printf 'TELEGRAM_BOT_TOKEN=%s\nANTHROPIC_API_KEY=%s\nALLOWED_USER_IDS=%s\n' \
+  "$token" "$api_key" "$allowed" > /run/pdf-agent/env.tmp
+mv /run/pdf-agent/env.tmp /run/pdf-agent/env
+echo "pdf-agent secrets loaded"
+SCRIPT
+chmod 700 /usr/local/sbin/pdf-agent-secrets
+
+cat > /etc/systemd/system/pdf-agent-secrets.service <<'UNIT'
+[Unit]
+Description=Load PDF agent secrets from SSM Parameter Store
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/pdf-agent-secrets
+Restart=on-failure
+RestartSec=15
+UNIT
+
+# --- Bot service -------------------------------------------------------------------
+cat > /etc/systemd/system/pdf-agent.service <<UNIT
+[Unit]
+Description=PDF agent Telegram bot
+# Wants (not Requires): if the secrets aren't in SSM yet, this unit fails on the
+# missing env file and keeps retrying every 10 s until they appear.
+Wants=pdf-agent-secrets.service network-online.target
+After=pdf-agent-secrets.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=$PROJECT_DIR
+EnvironmentFile=/run/pdf-agent/env
+Environment=HOME=$APP_HOME
+Environment=PROJECT_DIR=$PROJECT_DIR
+Environment=PYTHONUNBUFFERED=1
+Environment=DISABLE_AUTOUPDATER=1
+Environment=PATH=$VENV/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$VENV/bin/python $PROJECT_DIR/bot/bot.py
+Restart=on-failure
+RestartSec=10
+UMask=0027
+
+# No route to the instance metadata service: no instance-role credentials.
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Filesystem: everything read-only except the agent's home (which holds the
+# input/ and output/ data folders and Claude's session files).
+ProtectSystem=strict
+ReadWritePaths=$APP_HOME
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+# Privileges and kernel.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Resource limits (a huge PDF can't take the whole machine down).
+MemoryMax=80%
+TasksMax=512
+CPUQuota=180%
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now pdf-agent.service
+echo "user-data finished"
