@@ -28,13 +28,15 @@ output "ssm_put_parameter_commands" {
 }
 
 output "github_variables" {
-  description = "Repository variables for .github/workflows/deploy.yml. Set them with these commands (gh CLI), or in GitHub: Settings > Secrets and variables > Actions > Variables."
+  description = "Repository variables for .github/workflows/deploy.yml. Set them with these commands (gh CLI), or in GitHub: Settings > Secrets and variables > Actions > Variables. Everything else the workflow reads from these outputs."
   value = local.github_enabled ? [
     "gh variable set AWS_DEPLOY_ROLE_ARN --body '${aws_iam_role.github_deploy[0].arn}'",
     "gh variable set AWS_REGION --body '${var.aws_region}'",
-    "gh variable set CODE_BUCKET --body '${aws_s3_bucket.code.bucket}'",
-    "gh variable set DEPLOY_DOCUMENT --body '${aws_ssm_document.deploy.name}'",
-    "gh variable set BOT_NAME_TAG --body '${local.name}-bot'",
-    "gh variable set TF_ENVIRONMENT --body '${var.environment}'",
+    "gh variable set TF_ENVIRONMENT --body '${var.environment}'   # optional, default dev",
   ] : ["Set github_repo in envs/<env>.tfvars to enable GitHub deploys."]
+}
+
+output "deploy_document" {
+  description = "SSM document that deploys a code version on the bot (used by the GitHub deploy job)."
+  value       = aws_ssm_document.deploy.name
 }
