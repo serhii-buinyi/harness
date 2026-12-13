@@ -1,14 +1,22 @@
 name: Deploy bot
 
-# Deploys the bot code (my-project/) to the server on every push to master.
-# Other branches never deploy: the job is skipped here, and AWS itself only
-# lets runs of refs/heads/master assume the deploy role (terraform/github.tf).
+# On every push to master:
+#   check        tests and linters
+#   infra-plan   terraform plan with a read-only role; the plan is shown in the
+#                run summary (replaced/destroyed resources first)
+#   infra-apply  only if the plan has changes. Runs in the GitHub environment
+#                vars.TF_INFRA_ENVIRONMENT, which must require a reviewer: you read
+#                the plan, then approve. Only jobs in that environment can assume
+#                the apply role (terraform/github_terraform.tf).
+#   deploy       uploads the bot code and deploys it to the server over SSM.
+# Other branches never deploy: the jobs are skipped here, and AWS itself only
+# lets master runs (or the protected environment) assume the roles.
+# The infra jobs are skipped until vars.AWS_TF_PLAN_ROLE_ARN is set.
 on:
   push:
     branches: [master]
     paths:
       - "my-project/**"
-      - "!my-project/terraform/**"      # infra is applied with Terraform, not here
       - ".github/workflows/deploy.yml"
   workflow_dispatch: {}
 
@@ -52,9 +60,143 @@ jobs:
           bash -n scripts/pdf2txt.sh
           shellcheck -S error scripts/pdf2txt.sh
 
-  deploy:
+  infra-plan:
     needs: check
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' && vars.AWS_TF_PLAN_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: my-project/terraform
+    env: &tf_env
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_ENVIRONMENT: ${{ vars.TF_ENVIRONMENT }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      # prod lives in the default workspace, other environments in their own.
+      TF_WORKSPACE: ${{ vars.TF_ENVIRONMENT == 'prod' && 'default' || vars.TF_ENVIRONMENT }}
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Sign in to AWS (read-only)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_TF_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Init
+        run: &tf_init |
+          terraform init \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=my-project/terraform.tfstate" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Format and validate
+        run: |
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -lock=false -var-file="envs/$TF_ENVIRONMENT.tfvars" -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          [ "$code" -eq 1 ] && exit 1
+          if [ "$code" -eq 2 ]; then echo "changes=true" >> "$GITHUB_OUTPUT"; else echo "changes=false" >> "$GITHUB_OUTPUT"; fi
+
+          terraform show -no-color tfplan > plan.txt
+          risky=$(terraform show -json tfplan | jq -r '.resource_changes[]?
+            | select(.change.actions | index("delete"))
+            | "- **\(.change.actions | join(" then "))** `\(.address)`"')
+          {
+            echo "## Terraform plan: $TF_ENVIRONMENT"
+            if [ -n "$risky" ]; then
+              echo "### ⚠️ Destroyed or replaced"
+              echo "$risky"
+              echo
+            fi
+            echo '```'
+            grep -E '^(Plan:|No changes)' plan.txt || true
+            echo '```'
+            echo '<details><summary>Full plan</summary>'
+            echo
+            echo '```'
+            cat plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the plan for the apply job
+        if: steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: |
+            my-project/terraform/tfplan
+            my-project/terraform/.build/my-project.zip
+          include-hidden-files: true   # .build/
+          retention-days: 3
+          if-no-files-found: error
+
+  infra-apply:
+    needs: infra-plan
+    if: needs.infra-plan.outputs.changes == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Protected environment: the job waits here until a reviewer approves.
+    environment: ${{ vars.TF_INFRA_ENVIRONMENT }}
+    defaults:
+      run:
+        working-directory: my-project/terraform
+    env: *tf_env
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Sign in to AWS (apply)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_TF_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: my-project/terraform
+
+      - name: Init
+        run: *tf_init
+
+      # Applies exactly the reviewed plan. If the state changed since the plan,
+      # Terraform refuses ("saved plan is stale"): re-run the workflow.
+      - name: Apply
+        run: terraform apply -input=false tfplan
+
+  deploy:
+    needs: [check, infra-plan, infra-apply]
+    # Runs after a successful apply, or when there was nothing to apply / the
+    # infra jobs are not set up; never after a failed or rejected apply.
+    if: >-
+      always() && github.ref == 'refs/heads/master'
+      && needs.check.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.infra-plan.result)
+      && contains(fromJSON('["success","skipped"]'), needs.infra-apply.result)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -94,6 +236,17 @@ jobs:
             --query 'Reservations[].Instances[].InstanceId' --output text)
           [ -n "$ids" ] || { echo "::error::No running instance tagged Name=$BOT_NAME_TAG"; exit 1; }
           echo "Instances: $ids"
+
+          # A new or replaced instance needs a few minutes before SSM can reach it.
+          for id in $ids; do
+            for _ in $(seq 1 60); do
+              ping=$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$id" \
+                --query 'InstanceInformationList[0].PingStatus' --output text)
+              [ "$ping" = "Online" ] && break
+              echo "Waiting for SSM on $id ($ping)"; sleep 10
+            done
+            [ "$ping" = "Online" ] || { echo "::error::SSM agent on $id is not online"; exit 1; }
+          done
 
           # shellcheck disable=SC2086  # $ids is a space-separated list on purpose
           cid=$(aws ssm send-command --document-name "$DEPLOY_DOCUMENT" --instance-ids $ids \
