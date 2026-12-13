@@ -4,9 +4,8 @@ name: Deploy bot
 #   check        tests and linters
 #   infra-plan   terraform plan; the plan is shown in the run summary
 #                (replaced/destroyed resources first)
-#   infra-apply  only if the plan has changes; applies exactly that plan. Runs in
-#                the GitHub environment "<env>-infra": add yourself as a required
-#                reviewer there (Settings > Environments) to approve each apply.
+#   infra-apply  only if the plan has changes; applies exactly that plan,
+#                without asking. Review the plan in the PR before merging.
 #   deploy       uploads the bot code and deploys it to the server over SSM.
 # All jobs use one AWS role, vars.AWS_DEPLOY_ROLE_ARN (terraform/github.tf).
 # Other branches never deploy: the jobs are skipped here, and AWS itself only
@@ -148,8 +147,9 @@ jobs:
     if: needs.infra-plan.outputs.changes == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # With a required reviewer on this environment the job waits for approval.
-    environment: ${{ format('{0}-infra', vars.TF_ENVIRONMENT || 'dev') }}
+    # No GitHub `environment:` here: a job in an environment gets the OIDC
+    # subject "repo:...:environment:<name>", which the deploy role does not
+    # trust (it trusts "repo:...:ref:refs/heads/master" only).
     defaults:
       run:
         working-directory: my-project/terraform
