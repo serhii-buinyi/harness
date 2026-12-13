@@ -1,0 +1,9 @@
+# Terraform state for dev (AWS account 356240508765). No secrets here.
+#   AWS_PROFILE=sergey-dev terraform init -reconfigure -backend-config=envs/dev.s3.tfbackend
+#   terraform workspace select dev
+# State object: s3://<bucket>/env:/dev/<key>
+bucket       = "pdf-agent-tfstate-356240508765-us-east-1"
+key          = "my-project/terraform.tfstate"
+region       = "us-east-1"
+encrypt      = true
+use_lockfile = true

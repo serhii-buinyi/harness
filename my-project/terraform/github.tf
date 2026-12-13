@@ -1,6 +1,9 @@
-# GitHub Actions deploys: a role that only the workflow runs of one repository's
-# one branch can assume (GitHub OIDC, no long-lived AWS keys). It may only
-# upload the code zip and run the deploy document on this environment's bot.
+# GitHub Actions: one role (vars.AWS_DEPLOY_ROLE_ARN) that only workflow runs of
+# one repository's one branch can assume (GitHub OIDC, no long-lived AWS keys).
+# It runs Terraform plan/apply and the code deploy, so it can change this
+# account's infrastructure: everything except IAM, plus IAM for roles and
+# policies named "<project>-<env>-*" (its own included). Anyone who can push to
+# that branch can therefore change the infrastructure; protect the branch.
 
 locals {
   github_enabled = var.github_repo != ""
@@ -85,43 +88,31 @@ resource "aws_ssm_document" "deploy" {
   })
 }
 
+# Terraform manages EC2, S3 (incl. the state bucket), SSM, ...: PowerUserAccess
+# is everything except IAM, Organizations and account settings.
+resource "aws_iam_role_policy_attachment" "github_deploy_poweruser" {
+  count      = local.github_enabled ? 1 : 0
+  role       = aws_iam_role.github_deploy[0].name
+  policy_arn = "arn:${local.partition}:iam::aws:policy/PowerUserAccess"
+}
+
+# IAM only for this project's environment, plus the GitHub OIDC provider.
 data "aws_iam_policy_document" "github_deploy" {
   count = local.github_enabled ? 1 : 0
 
   statement {
-    sid       = "UploadCode"
-    actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.code.arn}/${aws_s3_object.code.key}"]
+    sid     = "ManageThisEnvironmentsIam"
+    actions = ["iam:*"]
+    resources = [
+      "arn:${local.partition}:iam::${local.account_id}:role/${local.name}-*",
+      "arn:${local.partition}:iam::${local.account_id}:instance-profile/${local.name}-*",
+      "arn:${local.partition}:iam::${local.account_id}:oidc-provider/token.actions.githubusercontent.com",
+    ]
   }
 
   statement {
-    sid       = "RunDeployDocument"
-    actions   = ["ssm:SendCommand"]
-    resources = [aws_ssm_document.deploy.arn]
-  }
-
-  # Only on this environment's bot instance (matched by its tags).
-  statement {
-    sid       = "OnThisBotOnly"
-    actions   = ["ssm:SendCommand"]
-    resources = ["arn:${local.partition}:ec2:${var.aws_region}:${local.account_id}:instance/*"]
-
-    condition {
-      test     = "StringEquals"
-      variable = "aws:ResourceTag/Project"
-      values   = [var.project]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "aws:ResourceTag/Environment"
-      values   = [var.environment]
-    }
-  }
-
-  statement {
-    sid       = "ReadDeployResults"
-    actions   = ["ssm:ListCommandInvocations", "ssm:GetCommandInvocation", "ssm:ListCommands", "ssm:DescribeInstanceInformation", "ec2:DescribeInstances"]
+    sid       = "ReadIam"
+    actions   = ["iam:Get*", "iam:List*"]
     resources = ["*"]
   }
 }

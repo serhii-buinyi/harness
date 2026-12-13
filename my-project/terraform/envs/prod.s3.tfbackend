@@ -1,0 +1,10 @@
+# Terraform state for prod (AWS account 888577056240, default workspace). No secrets here.
+# The bucket does not exist yet: create it in the prod account the same way as the
+# dev one (see backend.tf) before the first prod init.
+#   AWS_PROFILE=sergey-prod terraform init -reconfigure -backend-config=envs/prod.s3.tfbackend
+#   terraform workspace select default
+bucket       = "pdf-agent-tfstate-888577056240-us-east-1"
+key          = "my-project/terraform.tfstate"
+region       = "us-east-1"
+encrypt      = true
+use_lockfile = true
