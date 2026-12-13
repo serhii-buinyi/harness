@@ -4,6 +4,15 @@
 
 locals {
   github_enabled = var.github_repo != ""
+  # GitHub sends the OIDC subject either by name or with immutable IDs
+  # (owner@ID/name@ID); the ID form is trusted only for the pinned IDs.
+  github_repo_prefixes = concat(
+    ["repo:${var.github_repo}"],
+    var.github_repo_ids == "" ? [] : [format("repo:%s@%s/%s@%s",
+      split("/", var.github_repo)[0], split("/", var.github_repo_ids)[0],
+    split("/", var.github_repo)[1], split("/", var.github_repo_ids)[1])],
+  )
+  github_subjects = [for p in local.github_repo_prefixes : "${p}:ref:refs/heads/${var.github_branch}"]
   github_oidc_arn = local.github_enabled ? (
     var.github_oidc_provider_arn != "" ? var.github_oidc_provider_arn : aws_iam_openid_connect_provider.github[0].arn
   ) : ""
@@ -37,7 +46,7 @@ data "aws_iam_policy_document" "github_assume" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/${var.github_branch}"]
+      values   = local.github_subjects
     }
   }
 }
@@ -112,7 +121,7 @@ data "aws_iam_policy_document" "github_deploy" {
 
   statement {
     sid       = "ReadDeployResults"
-    actions   = ["ssm:ListCommandInvocations", "ssm:GetCommandInvocation", "ssm:ListCommands", "ec2:DescribeInstances"]
+    actions   = ["ssm:ListCommandInvocations", "ssm:GetCommandInvocation", "ssm:ListCommands", "ssm:DescribeInstanceInformation", "ec2:DescribeInstances"]
     resources = ["*"]
   }
 }

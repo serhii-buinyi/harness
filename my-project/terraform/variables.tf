@@ -92,10 +92,33 @@ variable "github_repo" {
   }
 }
 
+variable "github_repo_ids" {
+  description = <<-EOT
+    Numeric GitHub IDs of the repository owner and the repository, as "OWNER_ID/REPO_ID"
+    (e.g. "72278444/1495385690"). GitHub can put them in the OIDC subject
+    ("repo:owner@OWNER_ID/name@REPO_ID:ref:..."); the deploy role only trusts that form when
+    this is set. Find them in a refused AssumeRoleWithWebIdentity event in CloudTrail, or:
+    gh api repos/OWNER/NAME --jq '"\(.owner.id)/\(.id)"'
+  EOT
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.github_repo_ids == "" || can(regex("^[0-9]+/[0-9]+$", var.github_repo_ids))
+    error_message = "github_repo_ids must look like OWNER_ID/REPO_ID (two numbers)."
+  }
+}
+
 variable "github_branch" {
   description = "The only branch whose workflow runs may deploy."
   type        = string
   default     = "master"
+}
+
+variable "github_infra_environment" {
+  description = "GitHub environment that gates Terraform apply from Actions (give it required reviewers). Empty = \"<environment>-infra\"."
+  type        = string
+  default     = ""
 }
 
 variable "github_oidc_provider_arn" {
