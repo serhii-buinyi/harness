@@ -1,2 +1,3 @@
 claude-agent-sdk==0.2.193
 python-telegram-bot==22.8
+PyYAML==6.0.4

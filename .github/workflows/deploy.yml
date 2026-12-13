@@ -36,12 +36,16 @@ jobs:
           python-version: "3.12"   # same as Ubuntu 24.04 on the server
 
       - name: Install dependencies
-        run: pip install -r bot/requirements.txt
+        run: pip install -r bot/requirements.txt -r bot/requirements-dev.txt
 
       - name: Check Python
         run: |
           python -m py_compile bot/bot.py
           TELEGRAM_BOT_TOKEN=0:ci ALLOWED_USER_IDS=1 python -c "import sys; sys.path.insert(0, 'bot'); import bot"
+
+      - name: Test the bot (permissions, agents, sessions)
+        working-directory: my-project/bot
+        run: python -m pytest -q
 
       - name: Check shell scripts
         run: |
@@ -70,7 +74,7 @@ jobs:
       - name: Build code zip
         run: |
           echo "$GITHUB_SHA" > REVISION
-          zip -qr code.zip bot/bot.py bot/requirements.txt scripts CLAUDE.md .claude/agents REVISION
+          zip -qr code.zip bot/bot.py bot/system_prompt.md bot/requirements.txt scripts .claude/agents REVISION
           unzip -l code.zip
 
       - name: Upload to S3

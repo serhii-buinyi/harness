@@ -62,7 +62,7 @@ resource "aws_ssm_document" "deploy" {
         type           = "String"
         description    = "S3 object version id of code/my-project.zip (empty = latest)."
         default        = ""
-        allowedPattern = "^[A-Za-z0-9._-]{0,1024}$"
+        allowedPattern = "^[A-Za-z0-9._-]{0,256}$"
       }
     }
     mainSteps = [{

@@ -81,7 +81,7 @@ VERSION="$${1:-}"
 
 exec 9>/run/pdf-agent-deploy.lock
 flock -n 9 || { echo "ERROR: another deploy is running"; exit 1; }
-[[ -z "$VERSION" || "$VERSION" =~ ^[A-Za-z0-9._-]{1,1024}$ ]] || { echo "ERROR: bad version id"; exit 1; }
+[[ -z "$VERSION" || "$VERSION" =~ ^[A-Za-z0-9._-]{1,256}$ ]] || { echo "ERROR: bad version id"; exit 1; }
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
